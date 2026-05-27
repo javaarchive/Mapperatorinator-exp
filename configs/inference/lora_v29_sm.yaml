@@ -1,0 +1,18 @@
+defaults:
+  - v29
+  - override ../train@train: lora_v29_sm
+  - _self_
+ 
+output_type: [MAP]
+in_context: []
+super_timing: false
+
+# Override train.data settings to match what LoRA actually learned
+train:
+  data:
+    context_types:
+      - "in": []
+        "out": ['${context_type:map}']
+    add_timing: true
+    add_scroll_speed_ratio_token: false
+    add_kiai_special_token: false
