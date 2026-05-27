@@ -1,11 +1,12 @@
 import traceback
 from dataclasses import asdict
 from pathlib import Path
+import json
 
 from hydra import initialize_config_dir, compose
 from omegaconf import OmegaConf
 
-import excepthook  # noqa
+import utils.excepthook  # noqa
 import functools
 import os
 import platform
@@ -28,7 +29,7 @@ import webview
 import werkzeug.serving
 from flask import Flask, render_template, request, Response, jsonify
 
-import routed_pickle
+from utils import routed_pickle
 from config import InferenceConfig
 from osuT5.osuT5.event import ContextType
 from osuT5.osuT5.inference.server import InferenceClient
@@ -38,9 +39,69 @@ from inference import compile_args, get_server_address, main
 script_dir = os.path.dirname(os.path.abspath(__file__))
 template_folder = os.path.join(script_dir, 'template')
 static_folder = os.path.join(script_dir, 'static')
+descriptor_dataset_paths = {
+    'omdb': Path(script_dir) / 'datasets' / 'omdb_descriptors.json',
+    'user_tags': Path(script_dir) / 'datasets' / 'tags_2026.json',
+}
 
 if not os.path.isdir(static_folder):
     print(f"Warning: Static folder not found at {static_folder}. Ensure it exists and contains your CSS/images.")
+
+
+def format_descriptor_group_title(group_key: str) -> str:
+    return ' '.join(part.capitalize() for part in group_key.replace('_', ' ').split())
+
+
+def load_descriptor_set(dataset_path: Path, set_name: str) -> dict:
+    if not dataset_path.is_file():
+        print(f"Warning: Descriptor dataset not found at {dataset_path}.")
+        return {'groups': []}
+
+    with dataset_path.open('r', encoding='utf-8') as f:
+        tag_data = json.load(f)
+
+    groups = []
+    groups_by_key = {}
+
+    for tag in tag_data.get('tags', []):
+        full_name = (tag.get('name') or '').strip()
+        if not full_name:
+            continue
+
+        if '/' in full_name:
+            group_key, descriptor_name = full_name.split('/', 1)
+        else:
+            group_key, descriptor_name = 'other', full_name
+
+        group = groups_by_key.get(group_key)
+        if group is None:
+            group = {
+                'key': group_key,
+                'title': format_descriptor_group_title(group_key),
+                'items': [],
+            }
+            groups_by_key[group_key] = group
+            groups.append(group)
+
+        descriptor_value = (tag.get('value') or full_name).strip()
+        if not descriptor_value:
+            continue
+
+        group['items'].append({
+            'value': descriptor_value,
+            'label': descriptor_name,
+            'title': tag.get('description') or '',
+            'rulesetId': tag.get('ruleset_id'),
+            'translationKey': tag.get('translation_key') or (f"tag_{tag['id']}" if set_name == 'user_tags' else descriptor_value),
+        })
+
+    return {'groups': groups}
+
+
+DESCRIPTOR_SETS = {
+    set_name: load_descriptor_set(dataset_path, set_name)
+    for set_name, dataset_path in descriptor_dataset_paths.items()
+}
 
 
 # Set Flask environment to production before initializing Flask app to silence warning
@@ -128,6 +189,19 @@ def _protect_local_ui_endpoints():
 # --- pywebview API Class ---
 class Api:
     # No __init__ needed as we get the window dynamically
+    def set_window_title(self, title):
+        """Updates the native pywebview window title."""
+        if not webview.windows:
+            print("Error: No pywebview window found.")
+            return False
+
+        try:
+            webview.windows[0].set_title(title)
+            return True
+        except Exception:
+            traceback.print_exc()
+            return False
+
     def save_file(self, filename):
         """Opens a save file dialog and returns the selected file path."""
         # Get the window dynamically from the global list
@@ -224,12 +298,18 @@ def _ensure_inference_server(args):
         eval_mode=True,
         pickle_module=routed_pickle,
         lora_path=args.lora_path,
+        gamemode=args.gamemode,
+        auto_select_gamemode_model=args.auto_select_gamemode_model,
     )
     _server_owner_client = InferenceClient(
         model_loader,
         tokenizer_loader,
         max_batch_size=args.max_batch_size,
-        socket_path=get_server_address(args.model_path),
+        socket_path=get_server_address(
+            args.model_path,
+            gamemode=args.gamemode,
+            auto_select_gamemode_model=args.auto_select_gamemode_model,
+        ),
     )
 
     # Start the server in a dedicated thread that outlives per-job workers.
@@ -250,6 +330,19 @@ def _coerce_optional_float(v):
 
 def _coerce_bool_checkbox(form, key: str) -> bool:
     return key in form
+
+
+def _validate_year_for_model(model_name: str | None, year: int | None) -> None:
+    if year is None:
+        return
+
+    min_year = 2007
+    max_year = 2024 if model_name == 'v32' else 2023
+
+    if year < min_year or year > max_year:
+        raise ValueError(
+            f"Year must be between {min_year} and {max_year} for model '{model_name or 'unknown'}'."
+        )
 
 
 class _QueueWriter(io.TextIOBase):
@@ -312,7 +405,12 @@ def _inference_worker(cfg: InferenceConfig, out_q: mp.Queue):
 def index():
     """Renders the main HTML page."""
     # Jinja rendering is now handled by Flask's render_template
-    return render_template('index.html', csrf_token=LOCAL_UI_CSRF_TOKEN, csrf_header_name=CSRF_HEADER_NAME)
+    return render_template(
+        'index.html',
+        csrf_token=LOCAL_UI_CSRF_TOKEN,
+        csrf_header_name=CSRF_HEADER_NAME,
+        descriptor_sets=DESCRIPTOR_SETS,
+    )
 
 
 @app.route('/check_bf16_support', methods=['GET'])
@@ -364,6 +462,10 @@ def start_inference():
     cfg.gamemode = _coerce_optional_int(request.form.get('gamemode')) or 0
     cfg.difficulty = _coerce_optional_float(request.form.get('difficulty'))
     cfg.year = _coerce_optional_int(request.form.get('year'))
+    try:
+        _validate_year_for_model(config_name, cfg.year)
+    except ValueError as ve:
+        return jsonify({"status": "error", "message": str(ve)}), 400
 
     # Numeric settings
     cfg.hp_drain_rate = _coerce_optional_float(request.form.get('hp_drain_rate'))
