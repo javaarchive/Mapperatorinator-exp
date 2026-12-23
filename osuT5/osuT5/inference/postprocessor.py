@@ -14,7 +14,8 @@ from slider import TimingPoint, Beatmap
 from config import InferenceConfig
 from .slider_path import SliderPath
 from .timing_points_change import TimingPointsChange, sort_timing_points
-from ..dataset.data_utils import get_groups, Group, get_median_mpb, BEAT_TYPES
+from .mania_cleanup import clean_mania_hit_objects
+from ..dataset.data_utils import get_groups, Group, get_median_mpb, BEAT_TYPES, TIMED_EVENTS
 from ..tokenizer import Event, EventType
 
 OSU_TEMPLATE_PATH = os.path.join(os.path.dirname(__file__), "template.osu")
@@ -134,6 +135,7 @@ class Postprocessor(object):
         self.types_first = args.train.data.types_first
         self.has_pos = args.train.data.add_positions
         self.mania_bpm_normalized_scroll_speed = args.train.data.mania_bpm_normalized_scroll_speed
+        self.mania_cleanup = getattr(args, 'mania_cleanup', True)
         self.start_time = args.start_time
         self.end_time = args.end_time
         self.has_sv = args.train.data.add_sv
@@ -163,7 +165,7 @@ class Postprocessor(object):
         slider_head = None
         anchor_info = []
         last_anchor = None
-        hold_note_start = None
+        hold_note_starts: dict[int, Group] = {}
         drumroll_start = None
         denden_start = None
 
@@ -172,7 +174,17 @@ class Postprocessor(object):
                 timedelta(milliseconds=self.offset), self.beat_length, 4, 2, -1, 100, None, False
             )]
 
-        groups, _ = get_groups(events, types_first=self.types_first)
+        groups, group_indices = get_groups(events, types_first=self.types_first)
+        valid_groups = []
+        for group, indices in zip(groups, group_indices):
+            # An absent timestamp must not become an object at Group's default
+            # time of zero. LAST_ANCHOR can be untimed geometry in V2 sliders.
+            requires_time = group.event_type in TIMED_EVENTS and group.event_type != EventType.LAST_ANCHOR
+            if requires_time and not any(events[i].type == EventType.TIME_SHIFT for i in indices):
+                self.logger.warning(f"Warning: Skipping {group.event_type.value} group without a timestamp")
+                continue
+            valid_groups.append(group)
+        groups = valid_groups
         last_x, last_y = 256, 192
 
         if self.snap_near_perfect_overlaps_enabled:
@@ -219,9 +231,21 @@ class Postprocessor(object):
                     timing = self.set_sv(timedelta(milliseconds=int(round(group.time))), group.scroll_speed, timing)
 
             elif hit_type == EventType.HOLD_NOTE:
-                hold_note_start = group
+                column = min(max(int(group.x * beatmap_config.circle_size / 512), 0),
+                             int(beatmap_config.circle_size) - 1)
+                hold_note_start = hold_note_starts.get(column)
+                if hold_note_start is not None:
+                    self.logger.warning(
+                        f"Warning: Incomplete hold note at {int(round(hold_note_start.time))} in column {column}")
 
-            elif hit_type == EventType.HOLD_NOTE_END and hold_note_start is not None:
+                hold_note_starts[column] = group
+
+            elif hit_type == EventType.HOLD_NOTE_END:
+                column = min(max(int(group.x * beatmap_config.circle_size / 512), 0),
+                             int(beatmap_config.circle_size) - 1)
+                hold_note_start = hold_note_starts.pop(column, None)
+                if hold_note_start is None:
+                    continue
                 hitsound = hold_note_start.hitsounds[0] if len(hold_note_start.hitsounds) > 0 else 0
                 sampleset = hold_note_start.samplesets[0] if len(hold_note_start.samplesets) > 0 else 0
                 addition = hold_note_start.additions[0] if len(hold_note_start.additions) > 0 else 0
@@ -233,9 +257,11 @@ class Postprocessor(object):
                 if len(hold_note_start.volumes) > 0 and beatmap_config.mode != 3:
                     timing = self.set_volume(timedelta(milliseconds=int(round(hold_note_start.time))),
                                              hold_note_start.volumes[0], timing)
-                hold_note_start = None
 
             elif hit_type == EventType.DRUMROLL:
+                if drumroll_start is not None:
+                    self.logger.warning(f"Warning: Incomplete drumroll at {int(round(drumroll_start.time))}")
+
                 drumroll_start = group
 
             elif hit_type == EventType.DRUMROLL_END and drumroll_start is not None:
@@ -271,6 +297,9 @@ class Postprocessor(object):
                 drumroll_start = None
 
             elif hit_type == EventType.DENDEN:
+                if denden_start is not None:
+                    self.logger.warning(f"Warning: Incomplete denden at {int(round(denden_start.time))}")
+
                 denden_start = group
 
             elif hit_type == EventType.DENDEN_END and denden_start is not None:
@@ -289,6 +318,9 @@ class Postprocessor(object):
                 denden_start = None
 
             elif hit_type == EventType.SPINNER:
+                if spinner_start is not None:
+                    self.logger.warning(f"Warning: Incomplete spinner at {int(round(spinner_start.time))}")
+
                 spinner_start = group
 
             elif hit_type == EventType.SPINNER_END and spinner_start is not None:
@@ -425,10 +457,28 @@ class Postprocessor(object):
                 else:
                     timing = self.set_sv(timedelta(milliseconds=group.time), group.scroll_speed, timing)
 
+        for column, hold_note_start in hold_note_starts.items():
+            self.logger.warning(
+                f"Warning: Incomplete hold note at {int(round(hold_note_start.time))} in column {column}")
+
         # Remove any greenlines before the first timingpoint where parent is None
         if len(timing) > 0:
             first_timing_point = next(tp for tp in timing if tp.parent is None)
             timing = [tp for tp in timing if tp.offset >= first_timing_point.offset]
+
+        if beatmap_config.mode == 3 and self.mania_cleanup and len(timing) > 0:
+            def beat_length_at(t: int) -> float:
+                tp = self.timing_point_at(timedelta(milliseconds=t), timing)
+                return (tp if tp.parent is None else tp.parent).ms_per_beat
+
+            hit_object_strings, cleanup_stats = clean_mania_hit_objects(
+                hit_object_strings, int(beatmap_config.circle_size), beat_length_at)
+            if any(cleanup_stats.values()):
+                self.logger.info(f"Mania cleanup: {cleanup_stats}")
+
+        # Holds are completed in end-time order, which may differ from their
+        # start-time order when different columns overlap.
+        hit_object_strings.sort(key=lambda hit_object: int(hit_object.split(",", 3)[2]))
 
         # Write .osu file
         with open(OSU_TEMPLATE_PATH, "r", encoding="utf-8") as tf:
@@ -493,18 +543,18 @@ class Postprocessor(object):
 
         return beatmap.pack()
 
-    def write_result(self, result: str, output_path: str):
+    def write_result(self, output_path: str, result: str):
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
         # Write .osu file to directory
         with open(output_path, "w", encoding='utf-8-sig') as osu_file:
             osu_file.write(result)
 
-    def export_osz(self, osu_path: str, audio_path: str, output_path: str, background_path: str = None):
+    def export_osz(self, output_path: str, osu_content: str, osu_filename: str, audio_path: str, background_path: str = None):
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
         with zipfile.ZipFile(output_path, 'w') as zipf:
-            zipf.write(osu_path, os.path.basename(osu_path))
+            zipf.writestr(osu_filename, osu_content)
             zipf.write(audio_path, os.path.basename(audio_path))
 
             # Add background image if provided and exists
@@ -531,6 +581,9 @@ class Postprocessor(object):
     list[TimingPoint]:
         """Set a BPM-normalized scroll speed change at a specific time."""
         def apply_norm(td, r, t):
+            if not median_mpb:
+                # No usable redline to normalize against: keep the raw scroll speed.
+                return self.set_sv(td, normalized_scroll_speed, t)
             scroll_speed = normalized_scroll_speed * r.ms_per_beat / median_mpb
             return self.set_sv(td, scroll_speed, t)
 
@@ -625,19 +678,19 @@ class Postprocessor(object):
         if len(timing) == 0:
             return time
 
-        before_tp = self.timing_point_at(timedelta(milliseconds=time), timing)
-        before_tp = before_tp if before_tp.parent is None else before_tp.parent
-        before_time = round(before_tp.offset.total_seconds() * 1000)
+        current_tp = self.timing_point_at(timedelta(milliseconds=time), timing)
+        current_tp = current_tp if current_tp.parent is None else current_tp.parent
+        current_tp_time = round(current_tp.offset.total_seconds() * 1000)
+        before_tp = self.timing_point_at(timedelta(milliseconds=current_tp_time - 1), timing)
         after_tp = self.uninherited_timing_point_after(timedelta(milliseconds=time), timing)
-        after_time = round(after_tp.offset.total_seconds() * 1000) if after_tp is not None else None
+        after_tp_time = round(after_tp.offset.total_seconds() * 1000) if after_tp is not None else np.inf
 
-        # If the new time is too close to the next timing point, snap to the next timing point
-        if after_time is not None and time > before_time + 10 and time >= after_time - 10:
-            return after_time
+        current_interval = (current_tp_time, after_tp_time)
 
-        def local_ticks(divisor: int) -> set[int]:
-            ms_per_tick = before_tp.ms_per_beat / divisor
-            remainder = (time - before_time) % ms_per_tick
+        def local_ticks(tp: TimingPoint, divisor: int) -> set[int]:
+            tp_time = round(tp.offset.total_seconds() * 1000)
+            ms_per_tick = tp.ms_per_beat / divisor
+            remainder = (time - tp_time) % ms_per_tick
             return {
                 int(time - remainder - ms_per_tick),
                 int(time - remainder),
@@ -645,12 +698,29 @@ class Postprocessor(object):
                 int(time - remainder + 2 * ms_per_tick)
             }
 
-        ticks = local_ticks(snap_divisor)
+        def local_ticks_minus_ignored(tp: TimingPoint, divisor: int) -> set[int]:
+            ticks = local_ticks(tp, divisor)
 
-        # Remove ticks that are from bigger snap divisors because we specifically want to snap to the snap_divisor
-        ignore_divisors = ignore_ticks.get(snap_divisor, [1])
-        for ignore_divisor in ignore_divisors:
-            ticks -= local_ticks(ignore_divisor)
+            # Remove ticks that are from bigger snap divisors because we specifically want to snap to the snap_divisor
+            ignore_divisors = ignore_ticks.get(divisor, [1])
+            for ignore_divisor in ignore_divisors:
+                ticks -= local_ticks(tp, ignore_divisor)
+            return ticks
+
+        ticks = local_ticks_minus_ignored(current_tp, snap_divisor)
+        # Trim to ticks inside current interval with margin
+        m = 20
+        ticks = {tick for tick in ticks if current_interval[0] - m <= tick <= current_interval[1] + m}
+
+        if before_tp is not None:
+            before_ticks = local_ticks_minus_ignored(before_tp, snap_divisor)
+            before_ticks = {tick for tick in before_ticks if tick <= current_interval[0] + m}
+            ticks.update(before_ticks)
+
+        if after_tp is not None:
+            after_ticks = local_ticks_minus_ignored(after_tp, snap_divisor)
+            after_ticks = {tick for tick in after_ticks if tick >= current_interval[1] - m}
+            ticks.update(after_ticks)
 
         if len(ticks) == 0:
             # If we don't have any ticks, just return the original time
@@ -715,10 +785,12 @@ class Postprocessor(object):
             tp_change = TimingPointsChange(tp, uninherited=True)
             timing = tp_change.add_change(timing, True)
 
-        if len(timing) == 0:
-            timing = [
-                TimingPoint(timedelta(milliseconds=markers[0].time), 1000, 4, 2, -1, 100, None, False)
-            ]
+        # Beats may precede the first predicted BPM change. Seed that initial
+        # section too, otherwise its beats are fitted against a future redline
+        # and disappear when the timing is parsed for map generation.
+        first_marker_offset = timedelta(milliseconds=markers[0].time)
+        if len(timing) == 0 or timing[0].offset > first_marker_offset:
+            timing.insert(0, TimingPoint(first_marker_offset, 1000, 4, 2, -1, 100, None, False))
 
         counter = 0
         last_measure_time = markers[0].time

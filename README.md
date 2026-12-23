@@ -32,14 +32,17 @@
 
 # Mapperatorinator
 
-Try the generative model [here](https://colab.research.google.com/github/OliBomby/Mapperatorinator/blob/main/colab/mapperatorinator_inference.ipynb), or MaiMod [here](https://colab.research.google.com/github/OliBomby/Mapperatorinator/blob/main/colab/mai_mod_inference.ipynb). Check out a video showcase [here](https://youtu.be/FEr7t1L2EoA).
+Try the generative model [here](https://colab.research.google.com/github/OliBomby/Mapperatorinator/blob/main/colab/mapperatorinator_inference.ipynb), or MaiMod [here](https://colab.research.google.com/github/OliBomby/Mapperatorinator/blob/main/colab/mai_mod_inference.ipynb). Check out a video showcase [here](https://youtu.be/FEr7t1L2EoA). 
+Community Discord server [here](https://discord.gg/5uTwbXuACK).
+
+---
 
 Mapperatorinator is multi-model framework that uses spectrogram inputs to generate fully featured osu! beatmaps for all gamemodes and [assist modding beatmaps](#maimod-the-ai-driven-modding-tool).
 The goal of this project is to automatically generate rankable quality osu! beatmaps from any song with a high degree of customizability.
 
 This project is built upon [osuT5](https://github.com/gyataro/osuT5) and [osu-diffusion](https://github.com/OliBomby/osu-diffusion). In developing this, I spent about 5700 hours of GPU compute across 261 runs on my 4060 Ti and rented 4090 instances on vast.ai.
 
-#### Use this tool responsibly. Always disclose the use of AI in your beatmaps.
+### Use this tool responsibly. Always disclose the use of AI in your beatmaps.
 
 ## Installation
 
@@ -367,15 +370,23 @@ To do this, adapt `configs/train/lora_v32.yaml` to your needs and run the `lora_
 python osuT5/train.py -cn lora_v32 train_dataset_path="/workspace/datasets/cool_dataset" test_dataset_path="/workspace/datasets/cool_dataset" train_dataset_end=90 test_dataset_start=90 test_dataset_end=100
 ```
 
+I recommend making a dataset with:
+- At least 10 beatmaps
+- All songs fully mapped, no unfinished sections
+- A consistent mapping style or theme across the whole dataset
+- Varied song genres and difficulty ratings
+
 Important LoRA parameters to consider:
 - `pretrained_path`: Path or HF repo of the base model to fine-tune.
 - `r`: Rank of the LoRA matrices. Higher values increase model capacity but also memory usage.
 - `lora_alpha`: Scaling factor for the LoRA updates.
 - `total_steps`: Total number of training steps. Balance this according to your dataset size.
 - `enable_lora`: Whether to use LoRA or full model fine-tuning.
+- `lora_metadata.ckpt_subfolders`: Which checkpoint subfolder(s) the LoRA can be applied to during inference, e.g. `["gamemode=0"]` or `["", "gamemode=0"]`. If omitted or left `null`, the LoRA is always allowed to load.
 
 During inference, you can specify the LoRA weights to use with the `lora_path` argument.
 This can be a local path or a Hugging Face repo.
+The training checkpoint writes a `mapperatorinator_lora_metadata.json` file into the LoRA folder, and inference reads it to skip incompatible LoRAs automatically when the current model checkpoint subfolder does not match.
 
 ## See also
 - [Mapper Classifier](./classifier/README.md)
